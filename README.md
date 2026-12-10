@@ -1,1 +1,116 @@
-test 001
+# Tactile LeRobot
+
+用于将采集数据打包为 LeRobot v3 触觉数据集。打包内容包括双相机视频、左右触觉视频、机械臂与夹爪的状态和动作、原始触觉力、左右接触标签及任务文本。自动完成触觉增强，生成 `defm_change.mp4`。
+
+## 安装
+
+使用 Linux 和 Python 3.12。以下命令在本项目根目录执行，安装一次后即可在任意目录调用处理命令。
+
+```bash
+conda create -n tactile-data python=3.12 ffmpeg=7.1 -c conda-forge -y
+conda activate tactile-data
+# 安装已验证的 LeRobot 版本及其数据集依赖
+python -m pip install "lerobot==0.5.0"
+
+# 在 tactile_lerobot 项目根目录安装打包器和触觉模块
+python -m pip install -e .
+tactile-lerobot --help
+```
+
+本项目已验证 LeRobot **0.5.0**，其基础安装包含数据集读取依赖。触觉模块随本项目的 `pip install -e .` 一起安装。
+
+关于 `.[dataset]` 的版本区别需要注意。新版 LeRobot 源码的数据集选项名为单数 `dataset`，在 **LeRobot 源码目录**中执行以下命令。
+
+```bash
+cd /path/to/lerobot
+python -m pip install -e ".[dataset]"
+```
+
+该选项会安装该版本的数据集依赖。本项目当前的读取验证使用 LeRobot 0.5.0；新版源码的 `dataset` 选项适用于其自身版本，升级后的加载器需要重新验证。[新版依赖定义](https://github.com/huggingface/lerobot/blob/main/pyproject.toml)
+
+检查安装是否正确。
+
+```bash
+ffmpeg -hide_banner -encoders | grep libx264
+python -c "from importlib.metadata import version; from tactile_overlay import TactileProcessor; print('LeRobot', version('lerobot')); print('tactile module OK')"
+```
+
+## 使用
+
+```bash
+tactile-lerobot /path/to/recordings
+```
+
+将路径替换为自己的采集目录。打包入口会自动执行触觉增强和接触检测，再生成并校验 LeRobot 数据集。
+
+原始采集目录只读。增强视频和接触 CSV 写入同级 `recordings_work/prepared`，完整数据集输出到 `recordings_lerobot`。重新处理时自动校验并复用工作目录中已完成的增强结果。
+
+## 采集数据要求
+
+每条 episode 需要以下文件。两个相机为 30 Hz，机器人 CSV、力 CSV 和触觉视频为 90 Hz。
+
+```text
+episode_YYYYMMDD_HHMMSS/
+├── robot.csv
+├── tactile_force.csv
+├── sync_index.csv
+├── videos/
+│   ├── camera_f.mp4
+│   └── camera_l.mp4
+└── tactile_videos/
+    ├── sensor_left/
+    │   ├── defm.mp4
+    │   ├── depth.mp4
+    │   ├── raw.mp4
+    │   └── shear.mp4
+    └── sensor_right/             同样四个视频
+```
+
+| CSV | 必需列 |
+| --- | --- |
+| `robot.csv` | `sample_index`、`timestamp`、`joint_1` 至 `joint_6`、`gripper` |
+| `tactile_force.csv` | `sample_index`、`timestamp`、左右各自的 `sensor_left_fx/fy/fz` 和 `sensor_right_fx/fy/fz` |
+| `sync_index.csv` | `sample_index`、`timestamp`、`camera_f_video_frame`、`camera_l_video_frame` |
+
+三份 CSV 行数一致，`sample_index` 从 0 连续递增，时间戳有限且单调不减。同步表第 `3i` 行的相机索引为 `i`，中间两行相机索引为空。每侧第 0 帧触觉作为无接触基准，因此采集应从空载开始。
+
+## 触觉增强和输出
+
+增强和接触检测的代码在 `src/tactile_overlay/`，视频处理在 `src/tactile_lerobot/enhance.py`。每侧生成 90 Hz 的 `defm_change.mp4`，并在 `robot_change.csv` 添加 `left_contact`、`right_contact`。
+
+| 处理 | 默认参数 |
+| --- | --- |
+| 形变增强 | 噪声阈值 20，最小特征面积 2，增益 4，gamma 0.7，点半径 2 |
+| 接触检测 | 差异阈值 18，最小连通面积 2，最小接触像素数 6 |
+
+接触检测在图像增强和特征膨胀前完成。接触标签表示传感器接触响应。第一帧基准、图像差分、固定曲线和特征膨胀沿用原数据的处理方法。
+
+![真实采集数据的原始形变与增强对比](assets/enhancement.png)
+
+每个 30 Hz 样本的状态和动作均为 `[3, 15]`，保存对应的三个 90 Hz 子帧。15 列依次为六关节、夹爪、左接触、右接触、右侧 fx/fy/fz、左侧 fx/fy/fz。夹爪及关节沿用 CSV 原始单位。相同时间窗口的演示位置写入 state 和 action，数据集时间戳为 `frame_index / 30`。
+
+```text
+recordings_lerobot/
+├── data/chunk-000/file-*.parquet
+├── videos/<video_key>/chunk-000/file-*.mp4
+└── meta/
+    ├── info.json
+    ├── stats.json
+    ├── tasks.parquet
+    ├── episodes/chunk-000/file-000.parquet
+    └── source_episodes.json      源 episode 对照、缺件清单、尾部不足三行的计数
+```
+
+视频共 12 路，包含两路相机，以及每侧的 `defm`、`defm_change`、`depth`、`raw`、`shear`。官方加载器在每个样本时间戳返回每路一张图；状态和动作保有三个子帧。
+
+## 验证
+
+打包流程自动检查全部状态、动作、接触、时间戳、视频头和文件覆盖范围。报告保存在工作目录的 `validation.json`。
+
+代码验证命令如下。
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+源码来源见 [THIRD_PARTY.md](THIRD_PARTY.md)。

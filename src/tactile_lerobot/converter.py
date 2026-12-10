@@ -2,18 +2,19 @@
 """Convert tactile robot episodes into a LeRobot-style dataset.
 
 The converter samples one 30 Hz camera frame and packs the matching three
-90 Hz robot/tactile rows into each dataset row.
+90 Hz robot/tactile rows into each dataset row. Contact labels are read from
+robot_change.csv; original and enhanced deformation videos are both retained.
 """
 
 from __future__ import annotations
 
-import argparse
 import csv
 import json
 import math
 import shutil
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 DEFAULT_ROBOT_COLUMNS = [
@@ -24,7 +25,11 @@ DEFAULT_ROBOT_COLUMNS = [
     "joint_5",
     "joint_6",
     "gripper",
+    "left_contact",
+    "right_contact",
 ]
+
+CONTACT_COLUMNS = ["left_contact", "right_contact"]
 
 TACTILE_FORCE_COLUMNS = [
     "sensor_right_fx",
@@ -37,7 +42,8 @@ TACTILE_FORCE_COLUMNS = [
 
 CAMERAS = ["camera_f", "camera_l"]
 TACTILE_SENSORS = ["sensor_left", "sensor_right"]
-TACTILE_STREAMS = ["defm", "depth", "raw", "shear"]
+TACTILE_STREAMS = ["defm", "defm_change", "depth", "raw", "shear"]
+DATASET_FPS = 30
 WINDOW_SIZE = 3
 
 
@@ -50,10 +56,7 @@ def tactile_video_key(sensor: str, stream: str) -> str:
 
 
 def video_sources_for_episode(episode_dir: Path) -> dict[str, Path]:
-    sources = {
-        camera_video_key(camera): episode_dir / "videos" / f"{camera}.mp4"
-        for camera in CAMERAS
-    }
+    sources = {camera_video_key(camera): episode_dir / "videos" / f"{camera}.mp4" for camera in CAMERAS}
     sources.update(
         {
             tactile_video_key(sensor, stream): episode_dir / "tactile_videos" / sensor / f"{stream}.mp4"
@@ -121,6 +124,24 @@ def copy_video(src: Path, dst: Path) -> None:
 
 
 def maybe_probe_video(path: Path) -> dict[str, Any]:
+    # MP4 recordings normally contain a complete frame index. Use it directly;
+    # retain the decoding fallback for files without an indexed count.
+    try:
+        import av
+    except ImportError:
+        av = None
+    if av is not None:
+        with av.open(str(path)) as movie:
+            stream = movie.streams.video[0]
+            if stream.frames and stream.average_rate and stream.width and stream.height:
+                return {
+                    "width": stream.width,
+                    "height": stream.height,
+                    "fps": float(stream.average_rate),
+                    "frames": stream.frames,
+                    "codec": stream.codec_context.name,
+                    "pix_fmt": stream.codec_context.pix_fmt,
+                }
     ffprobe_meta: dict[str, Any] = {}
     cmd = [
         "ffprobe",
@@ -287,11 +308,7 @@ def validate_episode_data(
     issues: list[str] = []
     robot_path = episode_dir / robot_file
     tactile_force_path = episode_dir / tactile_force_file
-    missing_csvs = [
-        path.as_posix()
-        for path in (robot_path, tactile_force_path)
-        if not path.exists()
-    ]
+    missing_csvs = [path.as_posix() for path in (robot_path, tactile_force_path) if not path.exists()]
     if missing_csvs:
         issues.append(f"missing csv files={missing_csvs}")
 
@@ -301,11 +318,7 @@ def validate_episode_data(
         for sensor in TACTILE_SENSORS
         for stream in TACTILE_STREAMS
     }
-    missing_paths = [
-        path.as_posix()
-        for path in [*camera_paths.values(), *tactile_paths.values()]
-        if not path.exists()
-    ]
+    missing_paths = [path.as_posix() for path in [*camera_paths.values(), *tactile_paths.values()] if not path.exists()]
     if missing_paths:
         issues.append(f"missing video files={missing_paths}")
 
@@ -316,6 +329,18 @@ def validate_episode_data(
         issues.extend(csv_issues)
         _, robot_rows = read_csv_with_header(robot_path)
         issues.extend(validate_timestamps(robot_path, robot_rows, "robot"))
+        for column in CONTACT_COLUMNS:
+            if column not in robot_columns:
+                continue
+            for row_index, row in enumerate(robot_rows):
+                try:
+                    value = float(row.get(column, ""))
+                except (TypeError, ValueError):
+                    # Missing/non-numeric values are reported by validate_numeric_csv.
+                    continue
+                if value not in (0.0, 1.0):
+                    issues.append(f"robot contact must be 0 or 1: row={row_index} column={column} value={value}")
+                    break
     if tactile_force_path.exists():
         required_tactile_columns = ["timestamp", *tactile_force_columns]
         csv_issues, tactile_row_count = validate_numeric_csv(
@@ -487,7 +512,6 @@ def lerobot_v3_rows(rows: list[dict[str, Any]], feature_dim: int) -> list[dict[s
     if not rows:
         return []
 
-    first_timestamp = float(rows[0]["timestamp"])
     v3_rows: list[dict[str, Any]] = []
     for row in rows:
         v3_rows.append(
@@ -495,7 +519,10 @@ def lerobot_v3_rows(rows: list[dict[str, Any]], feature_dim: int) -> list[dict[s
                 "episode_index": int(row["episode_index"]),
                 "frame_index": int(row["frame_index"]),
                 "index": int(row["index"]),
-                "timestamp": float(row["timestamp"]) - first_timestamp,
+                # LeRobot queries the copied CFR videos using this timestamp:
+                # camera frame i and tactile frame 3*i share media time i/30.
+                # Raw capture clocks may drift and remain in the source rows/CSV.
+                "timestamp": int(row["frame_index"]) / DATASET_FPS,
                 "task_index": int(row["task_index"]),
                 "observation.state": reshape(row["observation.state"], feature_dim),
                 "action": reshape(row["action"], feature_dim),
@@ -547,8 +574,8 @@ def video_feature_from_meta(meta: dict[str, Any], fps: int) -> dict[str, Any]:
         "names": ["height", "width", "channels"],
         "info": None,
         "video.fps": fps,
-        "video.codec": "unknown",
-        "video.pix_fmt": "unknown",
+        "video.codec": meta.get("codec") or "unknown",
+        "video.pix_fmt": meta.get("pix_fmt") or "unknown",
         "video.is_depth_map": False,
         "has_audio": False,
     }
@@ -594,7 +621,7 @@ def write_lerobot_v3_metadata(
     video_keys = list(first_videos)
     for key in video_keys:
         meta = first_videos.get(key, {})
-        features[key] = video_feature_from_meta(meta, int(round(meta.get("fps") or 30)))
+        features[key] = video_feature_from_meta(meta, int(round(meta.get("fps") or DATASET_FPS)))
 
     total_frames = sum(item["length"] for item in all_episode_meta)
     info = {
@@ -606,7 +633,7 @@ def write_lerobot_v3_metadata(
         "chunks_size": 1000,
         "data_files_size_in_mb": 100,
         "video_files_size_in_mb": 200,
-        "fps": 30,
+        "fps": DATASET_FPS,
         "splits": {"train": f"0:{len(all_episode_meta)}"},
         "data_path": "data/chunk-{chunk_index:03d}/file-{file_index:03d}.parquet",
         "video_path": "videos/{video_key}/chunk-{chunk_index:03d}/file-{file_index:03d}.mp4",
@@ -630,7 +657,7 @@ def write_lerobot_v3_metadata(
             "data/chunk_index": 0,
             "data/file_index": file_index,
         }
-        fallback_duration = length / 30.0
+        fallback_duration = length / DATASET_FPS
         for key in video_keys:
             video_meta = meta["videos"].get(key, {})
             video_fps = float(video_meta.get("fps") or 0.0)
@@ -648,7 +675,11 @@ def write_lerobot_v3_metadata(
     pq.write_table(pa.Table.from_pylist(episodes_rows), episodes_path)
 
 
-def output_is_complete(out_dir: Path) -> tuple[bool, str]:
+def output_is_complete(
+    out_dir: Path,
+    state_columns: list[str] | None = None,
+    action_chunk_size: int | None = None,
+) -> tuple[bool, str]:
     info_path = out_dir / "meta" / "info.json"
     required_paths = [
         info_path,
@@ -675,7 +706,27 @@ def output_is_complete(out_dir: Path) -> tuple[bool, str]:
         return False, f"invalid totals episodes={total_episodes}, frames={total_frames}"
 
     features = info.get("features") or {}
+    expected_columns = state_columns if state_columns is not None else DEFAULT_ROBOT_COLUMNS + TACTILE_FORCE_COLUMNS
+    for key, window in (("observation.state", WINDOW_SIZE), ("action", action_chunk_size)):
+        feature = features.get(key) or {}
+        names = feature.get("names") or []
+        columns = names[1] if len(names) > 1 and isinstance(names[1], list) else []
+        if columns != expected_columns:
+            return False, f"{key} schema changed: got {columns}, expected {expected_columns}"
+        shape = feature.get("shape") or []
+        if (
+            len(shape) != 2
+            or shape[1] != len(expected_columns)
+            or not isinstance(shape[0], int)
+            or shape[0] <= 0
+            or (window is not None and shape[0] != window)
+        ):
+            return False, f"{key} shape changed: got {shape}, expected [{window}, {len(expected_columns)}]"
     video_keys = [key for key, feature in features.items() if feature.get("dtype") == "video"]
+    required_video_keys = set(video_sources_for_episode(Path(".")))
+    missing_video_keys = sorted(required_video_keys - set(video_keys))
+    if missing_video_keys:
+        return False, f"missing video features: {missing_video_keys}"
     for episode_index in range(total_episodes):
         data_path = out_dir / "data" / "chunk-000" / f"file-{episode_index:03d}.parquet"
         if not data_path.exists():
@@ -734,34 +785,24 @@ def check_dataset_integrity(
     return valid_episode_dirs, skipped_episodes
 
 
-def write_episode_list(path: Path, episode_dirs: list[Path]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", encoding="utf-8") as f:
-        for episode_dir in episode_dirs:
-            f.write(f"{episode_dir.resolve().as_posix()}\n")
-
-
-def write_invalid_episode_report(path: Path, skipped_episodes: list[dict[str, str]]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", encoding="utf-8") as f:
-        json.dump(skipped_episodes, f, ensure_ascii=False, indent=2)
-        f.write("\n")
-
-
 def convert_one_dataset(
     input_dir: Path,
     output_dir: Path,
     repo_id: str,
     task: str,
     prompt: str,
-    args: argparse.Namespace,
+    args: SimpleNamespace,
 ) -> bool:
     tactile_force_file = args.tactile_force_file
     robot_file = args.robot_file
     robot_columns = args.robot_columns
 
     if output_dir.exists() and not args.overwrite:
-        complete, reason = output_is_complete(output_dir)
+        complete, reason = output_is_complete(
+            output_dir,
+            robot_columns + args.tactile_force_columns,
+            args.action_chunk_size,
+        )
         if complete:
             print(f"skip completed dataset {output_dir}: {reason}")
             return False
@@ -819,10 +860,16 @@ def convert_one_dataset(
 
     write_lerobot_v3_metadata(output_dir, repo_id, prompt, all_episode_meta)
     write_lerobot_v3_stats(output_dir / "meta" / "stats.json", state_batches, action_batches)
-    complete, complete_reason = output_is_complete(output_dir)
+    complete, complete_reason = output_is_complete(
+        output_dir,
+        robot_columns + args.tactile_force_columns,
+        args.action_chunk_size,
+    )
     if not complete:
         raise SystemExit(f"output integrity check failed: {complete_reason}")
-    print(f"wrote {len(all_episode_meta)} episodes and {sum(item['length'] for item in all_episode_meta)} samples to {output_dir}")
+    print(
+        f"wrote {len(all_episode_meta)} episodes and {sum(item['length'] for item in all_episode_meta)} samples to {output_dir}"
+    )
     print(f"output integrity ok: {complete_reason}")
     print(f"task={task!r}, prompt={prompt!r}, robot_file={robot_file!r}, tactile_force_file={tactile_force_file!r}")
     if skipped_episodes:
@@ -845,178 +892,3 @@ def convert_one_dataset(
         print(json.dumps(preview, ensure_ascii=False, indent=2))
 
     return True
-
-
-def expand_values(values: list[Any] | None, count: int, name: str, default: Any | None = None) -> list[Any]:
-    if values is None:
-        if default is None:
-            raise SystemExit(f"--{name} is required")
-        return [default for _ in range(count)]
-    if len(values) == count:
-        return values
-    if len(values) == 1:
-        return [values[0] for _ in range(count)]
-    raise SystemExit(f"--{name} expects 1 value or {count} values, got {len(values)}")
-
-
-def expand_output_values(outputs: list[Path], input_count: int) -> list[Path]:
-    if input_count == 1 and len(outputs) == 1:
-        return outputs
-    if len(outputs) == input_count:
-        return outputs
-    raise SystemExit(f"--output expects {input_count} values when multiple --input paths are used, got {len(outputs)}")
-
-
-def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--input",
-        type=Path,
-        nargs="+",
-        default=[Path("data")],
-        help="one or more directories containing episode_* folders",
-    )
-    parser.add_argument(
-        "--output",
-        type=Path,
-        nargs="+",
-        default=[Path("lerobot_dataset")],
-        help="one output dataset directory, or one per input directory",
-    )
-    parser.add_argument(
-        "--repo-id",
-        nargs="+",
-        default=["local/tactile_lerobot"],
-        help="dataset id written into meta/info.json; accepts one value or one per input",
-    )
-    parser.add_argument(
-        "--task",
-        default="tactile_robot_episode",
-        help="task name written into meta/tasks.parquet",
-    )
-    parser.add_argument(
-        "--prompt",
-        nargs="+",
-        help="text prompt/instruction written into every sample row; accepts one value or one per input; defaults to --task",
-    )
-    parser.add_argument(
-        "--action-mode",
-        choices=["same", "next"],
-        default="same",
-        help="same: action uses the aligned 3-row window; next: action uses the next 3-row window",
-    )
-    parser.add_argument(
-        "--action-chunk-size",
-        type=int,
-        default=3,
-        help="number of 90 Hz rows stored in each action, for example 30",
-    )
-    parser.add_argument(
-        "--robot-file",
-        default="robot.csv",
-        help="raw robot CSV filename inside each episode",
-    )
-    parser.add_argument(
-        "--robot-columns",
-        nargs="+",
-        default=DEFAULT_ROBOT_COLUMNS,
-        help="robot CSV columns included before tactile force columns",
-    )
-    parser.add_argument(
-        "--tactile-force-file",
-        default="tactile_force.csv",
-        help="raw tactile force CSV filename inside each episode",
-    )
-    parser.add_argument(
-        "--tactile-force-columns",
-        nargs="+",
-        default=TACTILE_FORCE_COLUMNS,
-        help="raw tactile force columns appended after joint+gripper (defaults to left/right fx/fy/fz)",
-    )
-    parser.add_argument(
-        "--strict-integrity",
-        action="store_true",
-        help="fail the conversion if any input episode fails the integrity check",
-    )
-    parser.add_argument(
-        "--check-integrity-only",
-        action="store_true",
-        help="only run input integrity checks; do not write a LeRobot dataset",
-    )
-    parser.add_argument(
-        "--valid-episodes-file",
-        type=Path,
-        default=None,
-        help="when checking integrity only, write valid episode directories to this text file",
-    )
-    parser.add_argument(
-        "--invalid-episodes-file",
-        type=Path,
-        default=None,
-        help="when checking integrity only, write invalid episode reasons to this JSON file",
-    )
-    parser.add_argument("--overwrite", action="store_true", help="replace the output directory if it exists")
-    parser.add_argument("--print-samples", type=int, default=1, help="print N converted rows after writing")
-    return parser.parse_args()
-
-
-def main() -> None:
-    args = parse_args()
-    if args.action_chunk_size < 1:
-        raise SystemExit("--action-chunk-size must be >= 1")
-
-    inputs = args.input
-    if args.check_integrity_only:
-        outputs = [Path("_integrity_check_only") for _ in inputs]
-    else:
-        outputs = expand_output_values(args.output, len(inputs))
-    prompts = expand_values(args.prompt, len(inputs), "prompt", args.task)
-    repo_ids = expand_values(args.repo_id, len(inputs), "repo-id")
-
-    converted = 0
-    skipped = 0
-    for job_index, (input_dir, output_dir, prompt, repo_id) in enumerate(
-        zip(inputs, outputs, prompts, repo_ids, strict=True),
-        start=1,
-    ):
-        print(f"[{job_index}/{len(inputs)}] input={input_dir} output={output_dir}")
-        if args.check_integrity_only:
-            valid_episode_dirs, skipped_episodes = check_dataset_integrity(
-                input_dir=input_dir,
-                robot_file=args.robot_file,
-                robot_columns=args.robot_columns,
-                tactile_force_file=args.tactile_force_file,
-                tactile_force_columns=args.tactile_force_columns,
-                action_mode=args.action_mode,
-                action_chunk_size=args.action_chunk_size,
-                strict=args.strict_integrity,
-            )
-            if args.valid_episodes_file is not None:
-                write_episode_list(args.valid_episodes_file, valid_episode_dirs)
-                print(f"wrote valid episode list: {args.valid_episodes_file}")
-            if args.invalid_episodes_file is not None:
-                write_invalid_episode_report(args.invalid_episodes_file, skipped_episodes)
-                print(f"wrote invalid episode report: {args.invalid_episodes_file}")
-            print(
-                f"integrity check done: valid={len(valid_episode_dirs)}, "
-                f"invalid={len(skipped_episodes)}, robot_file={args.robot_file!r}, "
-                f"tactile_force_file={args.tactile_force_file!r}"
-            )
-            converted += 1
-            continue
-        did_convert = convert_one_dataset(
-            input_dir=input_dir,
-            output_dir=output_dir,
-            repo_id=repo_id,
-            task=args.task,
-            prompt=prompt,
-            args=args,
-        )
-        converted += int(did_convert)
-        skipped += int(not did_convert)
-
-    print(f"batch done: converted={converted}, skipped_completed={skipped}")
-
-
-if __name__ == "__main__":
-    main()
