@@ -37,13 +37,18 @@ python -c "from importlib.metadata import version; from tactile_overlay import T
 
 ## 使用
 
+例如，将 `/data/raw/chips` 中的采集数据打包到 `/data/lerobot/chips`，任务为抓起薯片并放入盒子。
+
 ```bash
-tactile-lerobot /path/to/recordings
+tactile-lerobot \
+  "/data/raw/chips" \
+  --output "/data/lerobot/chips" \
+  --prompt "pick up the chips and put it in the box"
 ```
 
-将路径替换为自己的采集目录。打包入口会自动执行触觉增强和接触检测，再生成并校验 LeRobot 数据集。
+第一个路径是原始采集目录，`--output` 是 LeRobot 输出目录，`--prompt` 是任务文本。将这三项替换为自己的内容，输出目录使用一个新目录。
 
-原始采集目录只读。增强视频和接触 CSV 写入同级 `recordings_work/prepared`，完整数据集输出到 `recordings_lerobot`。重新处理时自动校验并复用工作目录中已完成的增强结果。
+打包时自动完成触觉增强、接触标记和数据校验。原始采集目录只读，中间结果默认写入同级 `chips_work/prepared`，校验通过后生成指定的 LeRobot 数据集。
 
 ## 采集数据要求
 
