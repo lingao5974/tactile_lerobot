@@ -41,14 +41,19 @@ python -c "from importlib.metadata import version; from tactile_overlay import T
 
 ```bash
 tactile-lerobot \
-  "/data/raw/chips" \
-  --output "/data/lerobot/chips" \
-  --prompt "pick up the chips and put it in the box"
+  "/workspace/mnt/lingao/data/sl_tactile/演示数据/1209_抓薯片_SL02_420" \
+  --output "/workspace/mnt/lingao/data/sl_tactile/sl_tactile_change/1209_chip_SL02" \
+  --prompt "pick up the chips and put it in the box" \
+  --workers 16
 ```
 
 第一个路径是原始采集目录，`--output` 是 LeRobot 输出目录，`--prompt` 是任务文本。将这三项替换为自己的内容，输出目录使用一个新目录。
 
-打包时自动完成触觉增强、接触标记和数据校验。原始采集目录只读，中间结果默认写入同级 `chips_work/prepared`，校验通过后生成指定的 LeRobot 数据集。
+触觉增强按 episode 使用独立进程并行处理。`--workers 16` 指定 16 个进程；不填写时按 CPU 资源自动选择，最多 16 个。CSV 对齐检查也在工作进程中完成，进度会显示复用数量、错误数和预计剩余时间。每个进程独立维护左右触觉基准，OpenCV 和视频编码限制为单线程。
+
+默认跳过缺少文件的 episode，原因记录在工作目录的 `inventory.json` 和输出的 `meta/source_episodes.json`；使用 `--strict-incomplete` 可改为遇到缺件就停止。
+
+打包时自动完成触觉增强、接触标记和数据校验。原始采集目录只读，中间结果默认写入同级 `chips_work/prepared`，校验通过后生成指定的 LeRobot 数据集。中断后可重跑相同命令，已经完成且校验通过的增强结果会复用。并行进程数和每条轨迹的进程号记录在 `prepared/enhancement_report.json`。
 
 ## 采集数据要求
 

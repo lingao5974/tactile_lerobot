@@ -2,9 +2,7 @@
 """Enhance raw Daimon episodes and publish a validated local LeRobot v3 dataset."""
 
 import argparse
-import csv
 import json
-import math
 import shutil
 import subprocess
 import sys
@@ -40,29 +38,6 @@ def inventory(source):
     return selected, skipped
 
 
-def validate_clocks(episode):
-    counts = []
-    for name in ("robot.csv", "tactile_force.csv", "sync_index.csv"):
-        with (episode / name).open(newline="", encoding="utf-8-sig") as f:
-            previous = -math.inf
-            count = 0
-            for i, row in enumerate(csv.DictReader(f)):
-                timestamp = float(row["timestamp"])
-                if int(row["sample_index"]) != i or not math.isfinite(timestamp) or timestamp < previous:
-                    raise ValueError(f"Invalid sample index or clock: {episode.name}/{name} row {i}")
-                if name == "sync_index.csv":
-                    expected = str(i // 3) if i % 3 == 0 else ""
-                    for camera in converter.CAMERAS:
-                        if row[f"{camera}_video_frame"] != expected:
-                            raise ValueError(f"Unexpected camera alignment: {episode.name}/{camera} row {i}")
-                previous = timestamp
-                count += 1
-        counts.append(count)
-    if len(set(counts)) != 1 or counts[0] < 3:
-        raise ValueError(f"Unaligned CSV row counts: {episode} {counts}")
-    return counts[0]
-
-
 def link_inputs(episode, prepared, view):
     for source in original_files(episode):
         dest = view / source.relative_to(episode)
@@ -72,15 +47,15 @@ def link_inputs(episode, prepared, view):
         (view / name).symlink_to(prepared / name)
 
 
-def pack(source, output, work, prompt, repo_id, workers, skip_incomplete):
+def pack(source, output, work, prompt, repo_id, workers=0, skip_incomplete=True):
     import fcntl
 
     source, output, work = (p.resolve() for p in (source, output, work))
     paths = (source, output, work)
     if any(a.is_relative_to(b) for i, a in enumerate(paths) for j, b in enumerate(paths) if i != j):
         raise ValueError("Source, final dataset, and work directory must be separate trees")
-    if workers < 1 or not source.is_dir():
-        raise ValueError("Need an existing raw batch and positive worker count")
+    if workers < 0 or not source.is_dir():
+        raise ValueError("Need an existing raw batch and nonnegative worker count (0 selects automatically)")
     if output.exists():
         raise FileExistsError(f"Dataset already exists: {output}")
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -92,11 +67,22 @@ def pack(source, output, work, prompt, repo_id, workers, skip_incomplete):
             work / "inventory.json",
             {"selected": [p.name for p in selected], "skipped": skipped},
         )
-        if not selected or (skipped and not skip_incomplete):
-            raise ValueError(f"No complete episodes or missing inputs; see {work / 'inventory.json'}")
-        counts = [validate_clocks(ep) for ep in selected]
+        if not selected:
+            raise ValueError(f"No complete episodes found; see {work / 'inventory.json'}")
+        if skipped and not skip_incomplete:
+            raise ValueError(
+                f"{len(skipped)} episodes have missing inputs; use --skip-incomplete or see {work / 'inventory.json'}"
+            )
+        if skipped:
+            print(
+                f"Skipping {len(skipped)} incomplete episodes; processing {len(selected)} complete episodes. "
+                f"Details: {work / 'inventory.json'}",
+                flush=True,
+            )
         derivatives = work / "prepared"
-        enhance.enhance_batch(source, derivatives, workers, episodes=selected)
+        results = enhance.enhance_batch(source, derivatives, workers, episodes=selected)
+        row_counts = {item["episode"]: item["rows"] for item in results}
+        counts = [row_counts[ep.name] for ep in selected]
         signature = enhance.package_signature()
         # Put the publication staging directory on the same filesystem as its destination.
         with (
@@ -122,8 +108,10 @@ def pack(source, output, work, prompt, repo_id, workers, skip_incomplete):
                 overwrite=False,
                 print_samples=0,
             )
+            print(f"Packing {len(selected)} enhanced episodes into LeRobot v3", flush=True)
             converter.convert_one_dataset(view, staged, repo_id, prompt, prompt, config)
             report = work / "validation.json"
+            print(f"Validating dataset; report: {report}", flush=True)
             subprocess.run(
                 [
                     sys.executable,
@@ -203,12 +191,27 @@ def main():
     )
     p.add_argument("--prompt", default=DEFAULT_PROMPT, help="task text saved in every output dataset")
     p.add_argument("--repo-id", default="local/tactile_lerobot")
-    p.add_argument("--workers", type=int, default=4)
     p.add_argument(
-        "--skip-incomplete",
-        action="store_true",
-        help="record episodes with missing files in the manifest",
+        "--workers",
+        "--enhance-workers",
+        type=int,
+        default=0,
+        help="enhancement worker processes (default: auto, at most 16; 1 runs one worker)",
     )
+    completeness = p.add_mutually_exclusive_group()
+    completeness.add_argument(
+        "--skip-incomplete",
+        dest="skip_incomplete",
+        action="store_true",
+        help="skip episodes with missing files and record them in the manifest (default)",
+    )
+    completeness.add_argument(
+        "--strict-incomplete",
+        dest="skip_incomplete",
+        action="store_false",
+        help="stop before enhancement if any episode has missing files",
+    )
+    p.set_defaults(skip_incomplete=True)
     args = p.parse_args()
     source = args.input.resolve()
     try:
@@ -218,8 +221,8 @@ def main():
         roots = [source, output.resolve(), work.resolve()]
         if any(a.is_relative_to(b) for i, a in enumerate(roots) for j, b in enumerate(roots) if i != j):
             raise ValueError("Input, output and work directories must be separate trees")
-        if args.workers < 1 or not args.prompt.strip():
-            raise ValueError("Need positive workers and a nonempty prompt")
+        if args.workers < 0 or not args.prompt.strip():
+            raise ValueError("Need nonnegative workers (0=auto) and a nonempty prompt")
         if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
             raise ValueError("Install FFmpeg with libx264 and ensure ffmpeg/ffprobe are on PATH")
         if len(batches) > 1 or batches[0] != source:

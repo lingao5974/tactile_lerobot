@@ -857,6 +857,8 @@ def convert_one_dataset(
         state_batches.append(state_batch)
         action_batches.append(action_batch)
         copy_lerobot_v3_videos(output_dir, episode_dir, episode_index)
+        if len(all_episode_meta) == 1 or len(all_episode_meta) % 10 == 0 or len(all_episode_meta) == len(valid_episode_dirs):
+            print(f"LeRobot packing: {len(all_episode_meta)}/{len(valid_episode_dirs)} episodes", flush=True)
 
     write_lerobot_v3_metadata(output_dir, repo_id, prompt, all_episode_meta)
     write_lerobot_v3_stats(output_dir / "meta" / "stats.json", state_batches, action_batches)

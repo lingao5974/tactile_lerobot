@@ -1,6 +1,7 @@
 import csv
 import hashlib
 import json
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -11,7 +12,7 @@ import cv2
 import numpy as np
 import pyarrow.parquet as pq
 
-from tactile_lerobot import converter
+from tactile_lerobot import converter, enhance
 from tactile_lerobot.pipeline import discover_batches, pack
 
 
@@ -42,7 +43,79 @@ def write_video(path, fps, images):
         writer.release()
 
 
+def make_recording(episode, rows=180):
+    episode.mkdir(parents=True)
+    write_csv(
+        episode / "robot.csv",
+        ["sample_index", "timestamp", *converter.DEFAULT_ROBOT_COLUMNS[:-2]],
+        [[i, i / 90, *([i / 1000] * 7)] for i in range(rows)],
+    )
+    write_csv(
+        episode / "tactile_force.csv",
+        ["sample_index", "timestamp", *converter.TACTILE_FORCE_COLUMNS],
+        [[i, i / 90, *range(6)] for i in range(rows)],
+    )
+    write_csv(
+        episode / "sync_index.csv",
+        ["sample_index", "timestamp", "camera_f_video_frame", "camera_l_video_frame"],
+        [[i, i / 90, *([i // 3 if i % 3 == 0 else ""] * 2)] for i in range(rows)],
+    )
+    for key, path in converter.video_sources_for_episode(episode).items():
+        if path.name == "defm_change.mp4":
+            continue
+        camera = key.startswith("observation.images.")
+        images = np.zeros(((rows + 2) // 3 if camera else rows, 32, 32, 3), np.uint8)
+        if path.name == "defm.mp4":
+            offset = 10 if "sensor_left" in key else 20
+            images[offset : offset + 40, 8:20, 8:20] = 255
+        write_video(path, 30 if camera else 90, images)
+
+
 class TestPublicPack(unittest.TestCase):
+    def test_parallel_enhancement_matches_serial_and_keeps_sources_read_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "raw"
+            first = source / "episode_000"
+            make_recording(first)
+            for i in range(1, 4):
+                shutil.copytree(first, source / f"episode_{i:03d}")
+            episodes = sorted(source.iterdir())
+            before = snapshot(source)
+            serial = enhance.enhance_batch(source, root / "serial", 1, episodes)
+            parallel = enhance.enhance_batch(source, root / "parallel", 2, episodes)
+            self.assertEqual([row["rows"] for row in serial], [row["rows"] for row in parallel])
+            report = json.loads((root / "parallel/enhancement_report.json").read_text())
+            self.assertEqual(report["workers"], 2)
+            self.assertEqual(report["completed"], 4)
+            self.assertEqual(report["errors"], 0)
+            self.assertGreaterEqual(len(report["worker_pids"]), 2)
+            for episode in episodes:
+                for name in enhance.OUTPUT_NAMES:
+                    self.assertEqual(
+                        enhance.sha256(root / "serial" / episode.name / name),
+                        enhance.sha256(root / "parallel" / episode.name / name),
+                    )
+            self.assertEqual(snapshot(source), before)
+
+    def test_worker_rejects_misaligned_clocks_before_writing_derivatives(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            episode = root / "raw/episode_000"
+            make_recording(episode, 9)
+            path = episode / "tactile_force.csv"
+            with path.open(newline="") as stream:
+                rows = list(csv.reader(stream))
+            rows[2][0] = "99"
+            write_csv(path, rows[0], rows[1:])
+            before = snapshot(episode)
+            with self.assertRaisesRegex(RuntimeError, "episodes failed"):
+                enhance.enhance_batch(episode.parent, root / "work", 2, [episode])
+            report = json.loads((root / "work/enhancement_report.json").read_text())
+            self.assertIn("clock", report["episodes"][0]["error"])
+            self.assertFalse((root / "work/episode_000/robot_change.csv").exists())
+            self.assertEqual(snapshot(episode), before)
+
     def test_discovery_keeps_batches_separate_and_accepts_single_episode(self):
         with tempfile.TemporaryDirectory() as tmp:
             source = Path(tmp) / "采集 数据"
@@ -146,7 +219,6 @@ class TestPublicPack(unittest.TestCase):
                     "local/test",
                     "--workers",
                     "1",
-                    "--skip-incomplete",
                 ],
                 check=True,
             )

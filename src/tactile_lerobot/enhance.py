@@ -14,13 +14,15 @@ import subprocess
 import tempfile
 import time
 from concurrent.futures import ProcessPoolExecutor, as_completed
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 os.environ.setdefault("OMP_NUM_THREADS", "1")
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 
 import cv2
+
+from .converter import CAMERAS
 
 ENHANCEMENT = {
     "noise_threshold": 20,
@@ -65,6 +67,29 @@ def atomic_json(path, value):
         os.replace(temporary, path)
     finally:
         temporary.unlink(missing_ok=True)
+
+
+def validate_clocks(episode):
+    counts = []
+    for name in ("robot.csv", "tactile_force.csv", "sync_index.csv"):
+        with (episode / name).open(newline="", encoding="utf-8-sig") as f:
+            previous = -math.inf
+            count = 0
+            for i, row in enumerate(csv.DictReader(f)):
+                timestamp = float(row["timestamp"])
+                if int(row["sample_index"]) != i or not math.isfinite(timestamp) or timestamp < previous:
+                    raise ValueError(f"Invalid sample index or clock: {episode.name}/{name} row {i}")
+                if name == "sync_index.csv":
+                    expected = str(i // 3) if i % 3 == 0 else ""
+                    for camera in CAMERAS:
+                        if row[f"{camera}_video_frame"] != expected:
+                            raise ValueError(f"Unexpected camera alignment: {episode.name}/{camera} row {i}")
+                previous = timestamp
+                count += 1
+        counts.append(count)
+    if len(set(counts)) != 1 or counts[0] < 3:
+        raise ValueError(f"Unaligned CSV row counts: {episode} {counts}")
+    return counts[0]
 
 
 def source_manifest(episode):
@@ -155,6 +180,7 @@ def process_episode(source, destination, package_signature):
     ):
         raise ValueError(f"Enhancement output escapes its work directory: {destination}")
     begun = time.monotonic()
+    validate_clocks(source)
     inputs = source_manifest(source)
     contract = {
         "inputs": inputs,
@@ -171,6 +197,7 @@ def process_episode(source, destination, package_signature):
             verify_outputs(source, destination, saved)
             return {
                 "episode": source.name,
+                "worker_pid": os.getpid(),
                 "status": "skipped_verified",
                 "rows": saved["rows"],
                 "contact_rows": saved["contact_rows"],
@@ -316,6 +343,7 @@ def process_episode(source, destination, package_signature):
             capture.release()
     return {
         "episode": source.name,
+        "worker_pid": os.getpid(),
         "status": "ok",
         "rows": len(rows),
         "contact_rows": counts,
@@ -328,22 +356,57 @@ def package_signature():
     return {p.name: sha256(p) for p in sorted(package.glob("*.py"))}
 
 
+def automatic_workers():
+    """Budget roughly three CPU threads per episode: processing plus two encoders."""
+    cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
+    try:
+        quota, period = Path("/sys/fs/cgroup/cpu.max").read_text().split()
+        if quota != "max":
+            cpus = min(cpus, max(1, math.ceil(int(quota) / int(period))))
+    except (OSError, ValueError, ZeroDivisionError):
+        pass
+    return max(1, min(16, cpus // 3))
+
+
+@contextmanager
+def single_threaded_workers():
+    # Spawn inherits these values before importing OpenCV/NumPy in each worker.
+    names = ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS")
+    previous = {name: os.environ.get(name) for name in names}
+    try:
+        os.environ.update(dict.fromkeys(names, "1"))
+        yield
+    finally:
+        for name, value in previous.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+
+
 def enhance_batch(source, prepared, workers, episodes):
-    """Prepare derivatives outside the recording tree, reusing only verified episodes."""
+    """Validate and enhance independent episodes in separate CPU processes."""
     source, prepared = Path(source).resolve(), Path(prepared).resolve()
     if source == prepared or source in prepared.parents or prepared in source.parents:
         raise ValueError("Raw and prepared directories must be separate")
-    if not episodes or workers < 1:
-        raise ValueError("Expected episode_* directories and a positive worker count")
+    if not episodes or workers < 0:
+        raise ValueError("Expected episode_* directories and nonnegative workers (0=auto)")
+    workers = min(workers or automatic_workers(), len(episodes))
     prepared.mkdir(parents=True, exist_ok=True)
     signature = package_signature()
     results = []
-    with ProcessPoolExecutor(
-        max_workers=workers,
-        initializer=cv2.setNumThreads,
-        initargs=(1,),
-        mp_context=multiprocessing.get_context("spawn"),
-    ) as pool:
+    begun = time.monotonic()
+    report_path = prepared / "enhancement_report.json"
+    print(f"Enhancement: {len(episodes)} episodes, {workers} CPU processes; one thread per decoder/encoder", flush=True)
+    with (
+        single_threaded_workers(),
+        ProcessPoolExecutor(
+            max_workers=workers,
+            initializer=cv2.setNumThreads,
+            initargs=(1,),
+            mp_context=multiprocessing.get_context("spawn"),
+        ) as pool,
+    ):
         futures = {pool.submit(process_episode, ep, prepared / ep.name, signature): ep for ep in episodes}
         for future in as_completed(futures):
             ep = futures[future]
@@ -352,14 +415,30 @@ def enhance_batch(source, prepared, workers, episodes):
             except Exception as error:  # noqa: BLE001 - report failures per episode
                 results.append({"episode": ep.name, "status": "error", "error": str(error)})
                 logging.getLogger(__name__).error("%s: %s", ep.name, error)
-            if len(results) % 10 == 0 or len(results) == len(episodes):
-                print(f"{source.name}: {len(results)}/{len(episodes)}", flush=True)
+            if len(results) == 1 or len(results) % 10 == 0 or len(results) == len(episodes):
+                elapsed = time.monotonic() - begun
+                errors = sum(item["status"] == "error" for item in results)
+                reused = sum(item["status"] == "skipped_verified" for item in results)
+                eta = elapsed / len(results) * (len(episodes) - len(results))
+                print(
+                    f"{source.name}: {len(results)}/{len(episodes)} | "
+                    f"reused={reused} errors={errors} | elapsed={elapsed:.1f}s ETA={eta:.1f}s",
+                    flush=True,
+                )
+                atomic_json(
+                    report_path,
+                    {
+                        "workers": workers,
+                        "total": len(episodes),
+                        "completed": len(results),
+                        "elapsed_seconds": round(elapsed, 3),
+                        "worker_pids": sorted({item["worker_pid"] for item in results if "worker_pid" in item}),
+                        "episodes": sorted(results, key=lambda item: item["episode"]),
+                        "errors": errors,
+                    },
+                )
     results.sort(key=lambda item: item["episode"])
     failures = [item for item in results if item["status"] == "error"]
-    atomic_json(
-        prepared / "enhancement_report.json",
-        {"episodes": results, "errors": len(failures)},
-    )
     if failures:
-        raise RuntimeError(f"{len(failures)} episodes failed; see {prepared / 'enhancement_report.json'}")
-    return episodes
+        raise RuntimeError(f"{len(failures)} episodes failed; see {report_path}")
+    return results
